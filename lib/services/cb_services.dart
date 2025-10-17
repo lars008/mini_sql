@@ -118,19 +118,137 @@ class CouchbaseService {
   }
 
   // 🔹 Execute raw N1QL
-    static Future<List<Map<String, dynamic>>> executeN1QL(
+  static Future<List<Map<String, dynamic>>> executeN1QL(
       String dbName,
       String queryStr
     ) async {
-    final db = _db[dbName];
-    if (db == null) throw Exception("Database not opened");
+    try {
+      
+      final db = _db[dbName];
+      if (db == null) return [];
 
-    final query = await db.createQuery(queryStr);
-    final resultSet = await query.execute();
+      final queryLowerCase = queryStr.toLowerCase();
 
-    final results = await resultSet.allResults(); // ✅ Collect everything
-    return results.map((row) => row.toPlainMap()).toList();
+      if (queryLowerCase.contains('update') || queryLowerCase.contains('insert')) {
+        final id = getID(queryStr);
+        final setValues = parseN1qlUpdateToMap(queryStr);
+        final scopeCollection = getScopeCollection(queryStr);
+        if (scopeCollection.length != 2) {
+          throw Exception("Could not parse scope/collection from query.");
+        } else {
+            if (id == 'UNKNOWN_ID' || setValues.isEmpty) {
+              throw Exception("Could not parse ID or SET values from the query.");
+            } else {
+              await CouchbaseService().upsertDocument(
+                db,
+                id,
+                scopeCollection[1], // collection
+                scopeCollection[0], // scope
+                setValues
+              );
+              return [{'result': 'Document $id upserted successfully'}]; //collection.refresh
+            }
+        }
+      } else {
+
+        final query = await db.createQuery(queryStr);
+        final resultSet = await query.execute();
+
+        final result = await resultSet.allResults(); // ✅ Collect everything
+        return result.map((row) => row.toPlainMap()).toList();
+      }
+
+      
+    }
+    catch (e)
+    {
+      throw Exception('Error executing N1QL: $e.${e.toString()}');
+    }
   }
+
+  static String getID(String n1qlQuery) {
+    final idRegex = RegExp(r'WHERE\s+META\(\)\.id\s*=\s*"([^"]+)"', caseSensitive: false);
+    final idMatch = idRegex.firstMatch(n1qlQuery);
+    final docId = idMatch?.group(1) ?? 'UNKNOWN_ID';
+    return docId;
+  }
+
+  static List<String> getScopeCollection(String n1qlQuery) {
+    final collectionRegex =
+        RegExp(r'UPDATE\s+`[^`]+`\.`([^`]+)`\.`([^`]+)`', caseSensitive: false);
+    final collectionMatch = collectionRegex.firstMatch(n1qlQuery);
+    final scopeName = collectionMatch?.group(1);
+    final collectionName = collectionMatch?.group(2);
+
+
+    if (scopeName == null || collectionName == null) {
+      //print('❌ Could not parse scope/collection from query.');
+      return [];
+    } else {
+      return [scopeName, collectionName];
+    }
+  }
+
+ static Map<String, dynamic> parseN1qlUpdateToMap(String n1qlQuery) {
+  // Extract JSON fields inside the SET clause
+  final setSectionRegex = RegExp(r'SET([\s\S]*?)WHERE', caseSensitive: false);
+  final setSectionMatch = setSectionRegex.firstMatch(n1qlQuery);
+  final setSection = setSectionMatch?.group(1)?.trim();
+
+  if (setSection == null) return {};
+
+  // Split by commas not inside braces or brackets
+  final fieldRegex = RegExp(
+      r'([A-Za-z0-9_]+)\s*=\s*({[\s\S]*?}|\[[\s\S]*?\]|"[^"]*"|[^,]+)(?=,|$)',
+      caseSensitive: false);
+
+  final matches = fieldRegex.allMatches(setSection);
+
+  final result = <String, dynamic>{};
+
+  for (final match in matches) {
+    final field = match.group(1)!.trim();
+    final rawValue = match.group(2)!.trim();
+
+    dynamic parsedValue;
+    try {
+      parsedValue = jsonDecode(rawValue);
+    } catch (_) {
+      parsedValue = rawValue.replaceAll('"', '').trim();
+    }
+
+    result[field] = parsedValue;
+  }
+
+  return result;
+}
+
+
+  Future<void> upsertDocument(
+  Database db,
+  String docId,
+  String collection,
+  String reference,
+  Map<String, dynamic> updatedData,
+) async {
+
+  final openCollection = await db.collection(collection, reference);
+  // Try to get existing document
+  final existingDoc = await openCollection?.document(docId);
+
+  // Convert to mutable (create new if null)
+  final mutableDoc = existingDoc?.toMutable() ?? MutableDocument.withId(docId);
+
+  // Merge all key-value pairs
+  updatedData.forEach((key, value) {
+    mutableDoc.setValue(key: key, value);
+  });
+
+  // Save the document (insert or update)
+  await openCollection?.saveDocument(mutableDoc);
+
+  //print("✅ Document '$docId' upserted successfully!");
+}
 
   Future<List<String>> runQueryAndSuggest(
     String dbName,
